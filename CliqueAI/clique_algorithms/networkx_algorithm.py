@@ -1,5 +1,4 @@
 import networkx as nx
-from CliqueAI.protocol import MaximumCliqueOfLambdaGraph
 
 
 def networkx_algorithm(number_of_nodes: int, adjacency_list: list[list[int]]) -> list[int]:

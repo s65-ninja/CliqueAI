@@ -1,5 +1,3 @@
-from CliqueAI.protocol import MaximumCliqueOfLambdaGraph
-
 from .gnn_models import SC_MODEL
 
 

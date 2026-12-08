@@ -162,6 +162,9 @@ cython_debug/
 
 testing/
 
+# Downloaded live rounds for the miner backtest
+CliqueAI/problems/
+
 # Editors
 .vscode/settings.json
 

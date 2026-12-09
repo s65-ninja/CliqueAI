@@ -1,14 +1,14 @@
-"""Download a fixed backtest set, one cell per difficulty and time limit.
+"""Download a fixed backtest set, several rounds per difficulty and time limit.
 
 The live validator draws one of four graph sizes, then one time limit for
 that size. This walks the two public notebooks until every one of those
-cells has the requested number of saved rounds. The backtest reads
-``problems/dataset.json`` and does not download again.
+19 cells has the requested number of saved rounds (default 5 → 95 graphs).
+The backtest reads ``problems/dataset.json`` and does not download again.
 
 Run from the repo root:
 
-    python -m CliqueAI.fetch_backtest_data
-    python -m CliqueAI.fetch_backtest_data --per-cell 2 --lookback 400
+    python -m CliqueAI.fetch_data
+    python -m CliqueAI.fetch_data --per-cell 5 --lookback 800
 
 ``--lookback 0`` rebuilds the dataset from rounds already on disk.
 """
@@ -249,12 +249,19 @@ def fetch(per_cell: int, lookback: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download one backtest round per difficulty and time limit.")
-    parser.add_argument("--per-cell", type=int, default=1, help="Rounds to keep for each difficulty and time limit.")
+    parser = argparse.ArgumentParser(
+        description="Download backtest rounds per difficulty and time limit (19 cells)."
+    )
+    parser.add_argument(
+        "--per-cell",
+        type=int,
+        default=5,
+        help="Rounds to keep for each difficulty and time limit (default 5 → up to 95 graphs).",
+    )
     parser.add_argument(
         "--lookback",
         type=int,
-        default=250,
+        default=800,
         help="How many recent steps to scan on each logger. 0 uses only files already downloaded.",
     )
     args = parser.parse_args()

@@ -1,27 +1,32 @@
-"""Score the miner on the fixed rounds saved by ``fetch_backtest_data``.
+"""Score the miner on the fixed rounds saved by ``fetch_data``.
 
 This does not contact the network. Fetch first:
 
-    python -m CliqueAI.fetch_backtest_data
+    python -m CliqueAI.fetch_data
 
 Then, after each solver change:
 
-    python -m CliqueAI.miner_backtest
+    python -m CliqueAI.backtest
 
 The printed average is the rating a new hotkey would show on this fixed
-set. It is not the on-chain rank.
+set. It is not the on-chain rank. Each run writes a new table such as
+``result/report_20261208_074812.csv``.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import multiprocessing
+import time
+from datetime import datetime
 from pathlib import Path
 
 from CliqueAI.scoring.clique_scoring import CliqueScoreCalculator
 
 PROBLEMS = Path(__file__).resolve().parent / "problems"
+RESULT = Path(__file__).resolve().parent / "result"
 DATASET = PROBLEMS / "dataset.json"
 FLEETS = (
     "5HMevt8h",
@@ -31,27 +36,56 @@ FLEETS = (
     "5HHKTW5b",
     "5FcJnoeN",
 )
+REPORT_FIELDS = (
+    "logger_uid",
+    "difficulty",
+    "case_vertices",
+    "nodes",
+    "time_limit",
+    "size",
+    "best",
+    "optimality",
+    "diversity",
+    "reward",
+    "copied",
+    "timed_out",
+    *FLEETS,
+)
 # Leave this much of the synapse timeout for the reply to reach the validator.
 REPLY_MARGIN_SECONDS = 1.0
 
 
-def miner_clique(number_of_nodes: int, adjacency_list: list[list[int]]) -> list[int]:
-    """The call ``Miner.forward_graph`` makes."""
-    from CliqueAI.clique_algorithms.gnn_algorithm import scattering_clique_algorithm
-
-    return [int(vertex) for vertex in scattering_clique_algorithm(number_of_nodes, adjacency_list)]
+# Fixed seed for repeatable backtest scores. Live miner leaves seed unset.
+DEFAULT_BACKTEST_SEED = 20040325
 
 
-def _solve(job: tuple[int, list[list[int]]]) -> list[int]:
-    number_of_nodes, adjacency_list = job
-    return miner_clique(number_of_nodes, adjacency_list)
+def miner_clique(
+    number_of_nodes: int,
+    adjacency_list: list[list[int]],
+    time_limit: float,
+    seed: int | None = DEFAULT_BACKTEST_SEED,
+) -> list[int]:
+    """The call ``Miner.forward_graph`` makes, plus an optional fixed seed."""
+    from CliqueAI.clique_algorithms.competitive_algorithm import (
+        competitive_clique_algorithm,
+    )
+
+    return [
+        int(vertex)
+        for vertex in competitive_clique_algorithm(
+            number_of_nodes,
+            adjacency_list,
+            time_limit=time_limit,
+            seed=seed,
+        )
+    ]
 
 
 def load_problems() -> tuple[list[dict], list[dict]]:
     """Rounds named by dataset.json. Nothing is downloaded."""
     if not DATASET.exists():
         raise SystemExit(
-            "No fetched set yet. Run: python -m CliqueAI.fetch_backtest_data"
+            "No fetched set yet. Run: python -m CliqueAI.fetch_data"
         )
     manifest = json.loads(DATASET.read_text(encoding="utf-8"))
     problems = []
@@ -126,66 +160,86 @@ def _score_round(problem: dict, clique: list[int]) -> dict:
     }
 
 
-def _import_solver(_unused: int = 0) -> bool:
-    """Load the GNN and its checkpoint before the problem clock starts."""
-    from CliqueAI.clique_algorithms.gnn_algorithm import scattering_clique_algorithm
+def _warm_solver(seed: int | None = DEFAULT_BACKTEST_SEED) -> None:
+    """Load the C++ library or compile Numba kernels before the clock starts."""
+    from CliqueAI.clique_algorithms.competitive_algorithm import (
+        competitive_clique_algorithm,
+    )
 
-    return scattering_clique_algorithm is not None
-
-
-def _ready_pool(context):
-    """Start the solver process and load the GNN before the clock starts."""
-    pool = context.Pool(1)
-    pool.apply(_import_solver, ())
-    return pool
+    competitive_clique_algorithm(
+        3, [[1, 2], [0, 2], [0, 1]], time_limit=0.2, seed=seed
+    )
 
 
-def run_backtest() -> dict:
+def run_backtest(
+    difficulties: set[float] | None = None,
+    seed: int | None = DEFAULT_BACKTEST_SEED,
+) -> dict:
     problems, missing = load_problems()
+    if difficulties:
+        problems = [
+            problem
+            for problem in problems
+            if float(problem["difficulty"]) in difficulties
+        ]
+        missing = [
+            case
+            for case in missing
+            if float(case.get("difficulty") or -1) in difficulties
+        ]
     if not problems:
-        raise SystemExit("The fetched set has no rounds yet. Run: python -m CliqueAI.fetch_backtest_data")
-    print(f"scoring {len(problems)} saved rounds")
+        raise SystemExit("The fetched set has no rounds yet. Run: python -m CliqueAI.fetch_data")
+    if difficulties:
+        shown = ", ".join(f"{value:.1f}" for value in sorted(difficulties))
+        print(f"scoring {len(problems)} saved rounds (difficulty filter: {shown})")
+    else:
+        print(f"scoring {len(problems)} saved rounds")
     for case in missing:
         print(
             f"  missing d {case['difficulty']:.1f}  {case.get('vertices', '')}  "
             f"{case['time_limit']:.1f}s"
         )
-    context = multiprocessing.get_context("spawn")
-    pool = _ready_pool(context)
+    # Run in-process so a deadline returns the best clique found so far.
+    # Killing a worker process was wiping answers to [] and scoring reward 0.
+    if seed is None:
+        print("solver seed: random (parallel, live-like)")
+    else:
+        print(f"solver seed: {seed} (parallel, fixed RNG base)")
+    _warm_solver(seed=seed)
     rows = []
-    try:
-        for index, problem in enumerate(problems, start=1):
-            budget = max(0.2, problem["time_limit"] - REPLY_MARGIN_SECONDS)
-            job = (problem["number_of_nodes"], problem["adjacency_list"])
-            timed_out = False
-            try:
-                clique = pool.apply_async(_solve, (job,)).get(timeout=budget)
-            except multiprocessing.TimeoutError:
-                timed_out = True
-                clique = []
-                pool.terminate()
-                pool.join()
-                pool = _ready_pool(context)
-            except Exception as exc:
-                print(f"  solver failed: {exc}")
-                clique = []
-            row = _score_round(problem, clique)
-            row["timed_out"] = timed_out
-            row["case_vertices"] = problem.get("case_vertices") or ""
-            rows.append(row)
-            print(
-                f"  {index:02d} logger {row['logger_uid']}  "
-                f"d {row['difficulty']:.1f}  n {row['nodes']:3d}  "
-                f"limit {row['time_limit']:4.1f}s  "
-                f"size {row['size']:3d}/{row['best']:<3d}  "
-                f"opt {row['optimality']:.3f}  div {row['diversity']:.3f}  "
-                f"reward {row['reward']:.3f}"
-                + ("  timeout" if timed_out else "")
-                + ("  copied" if row["copied"] else "")
+    for index, problem in enumerate(problems, start=1):
+        budget = max(0.2, problem["time_limit"] - REPLY_MARGIN_SECONDS)
+        timed_out = False
+        clique: list[int] = []
+        started = time.perf_counter()
+        try:
+            clique = miner_clique(
+                problem["number_of_nodes"],
+                problem["adjacency_list"],
+                budget,
+                seed=seed,
             )
-    finally:
-        pool.terminate()
-        pool.join()
+        except Exception as exc:
+            print(f"  solver failed: {exc}")
+            clique = []
+        elapsed = time.perf_counter() - started
+        # True timeout only if we burned the budget and still have nothing useful.
+        if elapsed >= budget - 0.02 and not clique:
+            timed_out = True
+        row = _score_round(problem, clique)
+        row["timed_out"] = timed_out
+        row["case_vertices"] = problem.get("case_vertices") or ""
+        rows.append(row)
+        print(
+            f"  {index:02d} logger {row['logger_uid']}  "
+            f"d {row['difficulty']:.1f}  n {row['nodes']:3d}  "
+            f"limit {row['time_limit']:4.1f}s  "
+            f"size {row['size']:3d}/{row['best']:<3d}  "
+            f"opt {row['optimality']:.3f}  div {row['diversity']:.3f}  "
+            f"reward {row['reward']:.3f}"
+            + ("  timeout" if timed_out else "")
+            + ("  copied" if row["copied"] else "")
+        )
 
     count = len(rows) or 1
     mean_reward = sum(row["reward"] for row in rows) / count
@@ -211,9 +265,57 @@ def run_backtest() -> dict:
         "cases": _case_summary(rows),
         "rows": rows,
     }
-    PROBLEMS.mkdir(parents=True, exist_ok=True)
-    (PROBLEMS / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    report["saved"] = str(_write_report(rows))
     return report
+
+
+def _four_decimals(value) -> str:
+    """Four digits after the decimal. A missing fleet stays blank."""
+    if value is None or value == "":
+        return ""
+    return f"{float(value):.4f}"
+
+
+def _report_path(when: datetime | None = None) -> Path:
+    """A new file for this run, named with the local time."""
+    stamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    path = RESULT / f"report_{stamp}.csv"
+    extra = 2
+    while path.exists():
+        path = RESULT / f"report_{stamp}_{extra}.csv"
+        extra += 1
+    return path
+
+
+def _write_report(rows: list[dict]) -> Path:
+    """One row per scored round. Fleet means are columns."""
+    RESULT.mkdir(parents=True, exist_ok=True)
+    path = _report_path()
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=REPORT_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            fleets = row.get("fleets") or {}
+            written = {
+                "logger_uid": row["logger_uid"],
+                "difficulty": row["difficulty"],
+                "case_vertices": row.get("case_vertices") or "",
+                "nodes": row["nodes"],
+                "time_limit": row["time_limit"],
+                "size": row["size"],
+                "best": row["best"],
+                "optimality": row["optimality"],
+                "diversity": row["diversity"],
+                "reward": row["reward"],
+                "copied": row["copied"],
+                "timed_out": row["timed_out"],
+                **{
+                    prefix: _four_decimals(fleets.get(prefix))
+                    for prefix in FLEETS
+                },
+            }
+            writer.writerow(written)
+    return path
 
 
 def _case_summary(rows: list[dict]) -> list[dict]:
@@ -276,15 +378,31 @@ def _print_report(report: dict) -> None:
         print("This average is in the bottom band. A new hotkey showing it would publish near weight 0.")
     else:
         print("This average sits with the pack. Unique winning-size sets are what move it toward 2.80.")
-    print(f"saved {PROBLEMS / 'report.json'}")
+    print(f"saved {report['saved']}")
 
 
 def main() -> None:
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description="Score the miner on the fetched CliqueAI rounds. Does not download."
-    ).parse_args()
+    )
+    parser.add_argument(
+        "--difficulty",
+        action="append",
+        type=float,
+        default=None,
+        help="Only score these difficulties (repeatable), e.g. --difficulty 0.7 --difficulty 0.8",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_BACKTEST_SEED,
+        help=f"Fixed RNG base seed (default {DEFAULT_BACKTEST_SEED}). Parallel like live; use 0 for random.",
+    )
+    args = parser.parse_args()
+    difficulties = set(args.difficulty) if args.difficulty else None
+    seed = None if args.seed == 0 else int(args.seed)
     multiprocessing.freeze_support()
-    report = run_backtest()
+    report = run_backtest(difficulties=difficulties, seed=seed)
     _print_report(report)
 
 

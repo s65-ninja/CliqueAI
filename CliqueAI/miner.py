@@ -2,7 +2,7 @@ import time
 import typing
 
 import bittensor as bt
-from CliqueAI.clique_algorithms import scattering_clique_algorithm
+from CliqueAI.clique_algorithms import competitive_clique_algorithm
 from CliqueAI.graph.codec import GraphCodec
 from CliqueAI.protocol import MaximumCliqueOfLambdaGraph
 from common.base.miner import BaseMinerNeuron
@@ -31,10 +31,12 @@ class Miner(BaseMinerNeuron):
         codec = GraphCodec()
         adjacency_matrix = codec.decode_matrix(synapse.encoded_matrix)
         adjacency_list = codec.matrix_to_list(adjacency_matrix)
-        maximum_clique: list[int] = networkx_algorithm(synapse.number_of_nodes, adjacency_list)
-        # or use GNN models
-        # from CliqueAI.clique_algorithms import scattering_clique_algorithm
-        # maximum_clique = scattering_clique_algorithm(synapse.number_of_nodes, adjacency_list)
+        budget = max(0.2, float(getattr(synapse, "timeout", 6.0) or 6.0) - 1.0)
+        maximum_clique: list[int] = competitive_clique_algorithm(
+            synapse.number_of_nodes,
+            adjacency_list,
+            time_limit=budget,
+        )
         bt.logging.info(
             f"Maximum clique found: {maximum_clique} with size {len(maximum_clique)}"
         )

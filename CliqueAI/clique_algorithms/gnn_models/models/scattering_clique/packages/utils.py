@@ -10,6 +10,15 @@ def sparse_mx_to_torch_sparse_tensor(sparse_mx):
     )
     values = torch.from_numpy(sparse_mx.data)
     shape = torch.Size(sparse_mx.shape)
+    return sparse_coo(indices, values, shape)
+
+
+def sparse_coo(indices, values, shape):
+    """Build a sparse tensor with invariant checks explicitly turned off.
+
+    PyTorch warns when that choice is left implicit.
+    """
+    torch.sparse.check_sparse_tensor_invariants.disable()
     return torch.sparse_coo_tensor(indices, values, shape)
 
 

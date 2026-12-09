@@ -1,10 +1,17 @@
+#develop
+result/
+problems/
+contest/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
 
-# C extensions
+# C extensions / native solver binaries
 *.so
+*.dll
+*.dylib
+CliqueAI/clique_algorithms/native/cliqueai_max_clique.*
 
 # Distribution / packaging
 .Python
@@ -163,7 +170,7 @@ cython_debug/
 testing/
 
 # Downloaded live rounds for the miner backtest
-CliqueAI/problems/
+
 
 # Editors
 .vscode/settings.json
@@ -173,3 +180,6 @@ bittensor_test/
 
 # act secrets
 .secrets
+
+# Local build toolchain (zig) and its caches
+.tools/

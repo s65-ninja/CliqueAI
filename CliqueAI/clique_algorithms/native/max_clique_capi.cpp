@@ -85,3 +85,29 @@ CLIQUEAI_EXPORT int cliqueai_time_to_target(
     *out_seconds = solver.last_time_to_best();
     return static_cast<int>(c.size());
 }
+
+// Solve, then write the ranked candidate max cliques (best first) as
+// [size, v...] records. Returns ints written, or -1. The first record is the
+// clique cliqueai_solve would return.
+CLIQUEAI_EXPORT int cliqueai_solve_ranked(
+    int n,
+    const int* edges,
+    int edge_count,
+    double time_limit_sec,
+    int* out_flat,
+    int out_cap,
+    unsigned seed
+) {
+    if (n <= 0 || n > cliqueai::kMaxNodes || edges == nullptr || out_flat == nullptr) return -1;
+    cliqueai::MaxCliqueSolver solver(n);
+    for (int i = 0; i < edge_count; ++i) solver.add_edge(edges[2 * i], edges[2 * i + 1]);
+    solver.solve(time_limit_sec, seed);
+    int w = 0;
+    for (const auto& c : solver.ranked()) {
+        const int need = 1 + static_cast<int>(c.size());
+        if (w + need > out_cap) break;
+        out_flat[w++] = static_cast<int>(c.size());
+        for (int v : c) out_flat[w++] = v;
+    }
+    return w;
+}

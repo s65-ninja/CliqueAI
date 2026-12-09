@@ -215,9 +215,32 @@ def competitive_clique_algorithm(
     budget = 5.0 if time_limit is None else max(0.2, float(time_limit))
 
     try:
-        from CliqueAI.clique_algorithms.native import cpp_available, cpp_max_clique
+        from CliqueAI.clique_algorithms.native import (
+            cpp_available,
+            cpp_max_clique,
+            cpp_ranked_cliques,
+        )
 
         if cpp_available() and number_of_nodes <= 1024:
+            from CliqueAI.clique_algorithms.hotkey_coordination import (
+                coord_dir,
+                coordinated_clique,
+                graph_key,
+            )
+
+            directory = coord_dir()
+            if directory is not None:
+                # Several of the operator's own hotkeys: one shared solve per
+                # round, then each process claims a different clique.
+                chosen = coordinated_clique(
+                    directory,
+                    graph_key(number_of_nodes, adjacency_list),
+                    budget,
+                    lambda t: cpp_ranked_cliques(
+                        number_of_nodes, adjacency_list, time_limit=t, seed=seed
+                    ),
+                )
+                return [int(v) for v in chosen]
             return [
                 int(v)
                 for v in cpp_max_clique(

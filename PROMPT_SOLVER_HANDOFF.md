@@ -149,9 +149,10 @@ Hard instance that must reach size **66**:
   phase. No overrun seen (max 29.09s on 29s budget, typically under).
 - Elites: hash-deduped (`zob_` XOR keys), cap 2048. `pick_elite` = uniform random
   among max-size elites, skipping our degree-greedy default.
-- Tooling: `python -m CliqueAI.backtest` for scoring; `build_native` uses a repo-local
-  zig in `.tools/zig` (`pip install --target .tools/zig ziglang`) with caches in
-  `.tools/zig-cache`.
+- Tooling: `python -m CliqueAI.bench_graph` (repeat runs, size distribution, validity),
+  `python -m CliqueAI.elite_diag` (our elites vs logged answers, needs
+  `cliqueai_solve_elites` export). `build_native` uses a repo-local zig in `.tools/zig`
+  (`pip install --target .tools/zig ziglang`) with caches in `.tools/zig-cache`.
 - numba and the GNN deps (torch/igraph) are now optional imports.
 
 ### Results
@@ -165,7 +166,7 @@ Hard instance that must reach size **66**:
 
 ### Diversity ceiling (why the pack mean 2.72 is not reachable in this backtest)
 
-On most rounds the logged pack answers already cover **every**
+`elite_diag` shows that on most rounds the logged pack answers already cover **every**
 max clique that exists (e.g. 24/24, 31/31, 45/45), so any valid answer is a copy.
 Logged vs unlogged elites show no signal (LS hit counts, discovery order, degrees,
 greedy overlap), so uniform random over a big pool is the live-safe optimum.
@@ -187,8 +188,8 @@ were spread across the cliques before ours is added.
 - Installed from `requirements.txt` minus `bittensor` / `async-substrate-interface`
   (`bittensor-wallet` has no Windows wheel and needs Rust); list in
   `.tools/requirements-windows.txt`. Live miner should run on Ubuntu/WSL with full reqs.
-- Use: `.venv\Scripts\python.exe -m CliqueAI.backtest` (and `build_native`).
-  uv caches: `UV_CACHE_DIR=.tools/uv-cache`.
+- Use: `.venv\Scripts\python.exe -m CliqueAI.backtest` (and `build_native`, `bench_graph`,
+  `ttt_bench`, `elite_diag`). uv caches: `UV_CACHE_DIR=.tools/uv-cache`.
 
 ### Solver changes
 
@@ -201,6 +202,9 @@ were spread across the cliques before ours is added.
   2-thread time-to-target sum 0.73s → 0.61s.
 - Knobs: `CLIQUEAI_THREADS`, `CLIQUEAI_PD` (force pd), `CLIQUEAI_GREEDY`,
   `CLIQUEAI_EXACT`, `CLIQUEAI_HEUR`.
+- New diagnostic export `cliqueai_time_to_target` + `python -m CliqueAI.ttt_bench`
+  (stops at the pack best size; reports median/mean time per hard round).
+
 ### Measurements
 
 | test | before this pass | after |
@@ -216,3 +220,74 @@ were spread across the cliques before ours is added.
 Size is saturated on this dataset; mean reward is now limited by diversity (see ceiling
 note above: ~2.48 expected, oracle ~2.58). Single-run backtest mean varies ±0.05 from the
 random pick alone.
+
+## Status update 3 (2026-12-09): more data + diversity
+
+### Data
+
+- `python -m CliqueAI.fetch_data --per-cell 6 --lookback 1500` → 114 rounds (6 per cell)
+  in `problems/dataset.json`. Older sets kept: `dataset_v1.json` (19), `dataset_v2_3per.json` (57).
+
+### Why our diversity is lower than the pack's (public rounds, max-size answers only)
+
+- Pack coldkeys run 17–60 hotkeys each and score mean 1/count ≈ 0.79–0.82; single-hotkey
+  coldkeys score 0.37–0.70. The pack submits 1982 of 2052 max-size answers.
+- Same-coldkey duplicate pairs are rare (75) vs cross-coldkey (706): the pack coordinates
+  its **own** hotkeys so they never submit the same clique.
+- Grouping max cliques into families (overlap ≥ L−3): small isolated families are
+  covered almost fully, large plateau families are mostly untouched (e.g. 0/82, 0/96,
+  16/1105). In 29/52 multi-clique rounds we found cliques nobody submitted.
+
+### Changes (live-safe: no current-round answers of other miners are used)
+
+1. **Ranked pick** (`rank_elites_locked`): largest family first, then most plateau
+   neighbours (overlap ≥ L−1); the solver returns a uniform pick from the top 10%
+   (min 3). Offline mean 1/(m+1): uniform 0.602 / 0.575 → 0.611 / 0.590 on the fit /
+   unseen halves (`.tools/topq_rules.py`). The pure argmax was nearly deterministic
+   (6 independent processes → 1 distinct clique), so it is not used. Rules that did not
+   hold on unseen rounds (lexicographic +0.043 → +0.004, LS hit counts, discovery order)
+   are not used.
+2. **Own-hotkey coordination** (opt-in): `CliqueAI/clique_algorithms/hotkey_coordination.py`.
+   Set the same `CLIQUEAI_COORD_DIR` for every miner process you run (shared mount for
+   several machines). Each process claims the best-ranked clique not yet claimed by
+   another of **your** processes for that round (atomic O_EXCL files; pruned after 15 min).
+   Test: 6 processes on round 157080 → 6/6 distinct (uncoordinated: 3/6).
+3. New exports: `cliqueai_solve_ranked` (C), `cpp_ranked_cliques` (Python).
+
+### Analysis scripts (in `.tools/`, not committed)
+
+`enum_elites.py` (cache our elites per round), `collide.py` (who duplicates whom),
+`families.py`, `fam_rules.py`, `topq_rules.py` (selection rules, fit vs unseen),
+`coord_test.py` (N processes on one round).
+
+### Backtest on 114 rounds (new pick)
+
+`report_20261209_133802.csv`: mean 2.504 (pack 2.720), winning size **114/114**, one short 0,
+too late 0, invalid 0, same vertex list 77/114 (mostly rounds whose max cliques the pack
+already covers in full — unavoidable for one extra hotkey in this backtest).
+
+### Single-hotkey comparison (operator runs one hotkey; coordination stays off)
+
+`.tools/div_compare.py` on the 114 rounds, mean 1/count over max-size answers:
+ours (new pick) **0.662**; other single-hotkey coldkeys 0.465 / 0.527; pack coldkeys
+(17–60 hotkeys each) 0.780–0.815. The pack's edge comes from spreading its own hotkeys over
+distinct cliques, which one hotkey cannot reproduce. Perfect knowledge of the pack's answers
+(not live-safe) would add only +0.10–0.14, and that is the upper bound for any pick rule.
+
+### Many hotkeys (one operator)
+
+`hotkey_coordination.py` (enabled by `CLIQUEAI_COORD_DIR`, same folder for every own miner process):
+- **One solve per round**: the first own process to see a round's graph leads (atomic
+  `<key>.lead`), solves with budget − 0.5 s and publishes the ranked max cliques
+  (`<key>.ranked.json`, up to 512). Others wait for it instead of all running 16-thread
+  solves on the same CPU; if the leader died they run a 0.3 s solve themselves.
+- **Even spread**: claims go round-robin (`<key>_<clique>_<level>.claim`): every clique once,
+  then every clique twice, ... Example: 12 hotkeys, 3 max cliques → 4/4/4 (uncoordinated 7/4/1);
+  12 hotkeys, 2048 max cliques → 12 distinct. Max wall time 2.0 s on a 2 s limit.
+- Launcher: `./start_miners_multi.sh <coldkey> <ip> <first-port> <hk1> <hk2> ... [-- extra args]`
+  (one pm2 process per hotkey, ports first-port+i, shared claim folder
+  `/var/tmp/cliqueai-claims-<coldkey>`). `start_miner.sh` cannot be used per hotkey: it deletes
+  the previous pm2 process.
+- Several machines: point `CLIQUEAI_COORD_DIR` at the same shared mount (e.g. NFS). Without a
+  shared mount, each machine coordinates only its own hotkeys.
+- Test: `.tools/coord_test.py <round.json> <N> <seconds> [--dead-leader]`.

@@ -34,6 +34,9 @@ def _load() -> Optional[ctypes.CDLL]:
             ctypes.c_uint,
         ]
         lib.cliqueai_solve.restype = ctypes.c_int
+        if hasattr(lib, "cliqueai_solve_ranked"):
+            lib.cliqueai_solve_ranked.argtypes = lib.cliqueai_solve.argtypes
+            lib.cliqueai_solve_ranked.restype = ctypes.c_int
         lib.cliqueai_max_nodes.argtypes = []
         lib.cliqueai_max_nodes.restype = ctypes.c_int
         _LIB = lib
@@ -97,3 +100,49 @@ def cpp_max_clique(
     if size < 0:
         raise RuntimeError("native cliqueai_solve failed")
     return [int(out[i]) for i in range(size)]
+
+
+def cpp_ranked_cliques(
+    number_of_nodes: int,
+    adjacency_list: list[list[int]],
+    time_limit: float,
+    seed: Optional[int] = None,
+    max_candidates: int = 512,
+) -> list[list[int]]:
+    """Solve once; return our ranked max cliques, best first (first == cpp_max_clique)."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(_LOAD_ERROR or "C++ backend unavailable")
+    if not hasattr(lib, "cliqueai_solve_ranked"):
+        return [cpp_max_clique(number_of_nodes, adjacency_list, time_limit, seed)]
+    if number_of_nodes <= 0:
+        return []
+    if number_of_nodes > int(lib.cliqueai_max_nodes()):
+        raise RuntimeError(f"graph has {number_of_nodes} nodes; native max is {lib.cliqueai_max_nodes()}")
+    edges: list[int] = []
+    for u, neighbors in enumerate(adjacency_list):
+        for v in neighbors:
+            if v > u:
+                edges.append(u)
+                edges.append(v)
+    if not edges:
+        return [[0]]
+    native_seed = 0 if seed is None else max(0, int(seed))
+    edge_arr = (ctypes.c_int * len(edges))(*edges)
+    cap = max_candidates * (number_of_nodes + 1)
+    out = (ctypes.c_int * cap)()
+    written = int(
+        lib.cliqueai_solve_ranked(
+            int(number_of_nodes), edge_arr, len(edges) // 2, float(time_limit), out, cap,
+            ctypes.c_uint(native_seed),
+        )
+    )
+    if written < 0:
+        raise RuntimeError("native cliqueai_solve_ranked failed")
+    cliques: list[list[int]] = []
+    i = 0
+    while i < written:
+        size = out[i]
+        cliques.append([int(out[i + 1 + k]) for k in range(size)])
+        i += 1 + size
+    return cliques

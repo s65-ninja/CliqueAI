@@ -290,6 +290,8 @@ private:
     std::vector<std::atomic<int>> freq_;
     std::vector<std::vector<int>> nonadj_;
     int target_size_ = 0;
+    std::vector<std::vector<int>> ranked_;
+    size_t pick_index_ = 0;
     double time_to_best_ = 0.0;
     // Order-independent clique hash (XOR of per-vertex keys), shared by all
     // threads so local-search hit counts can be merged.
@@ -460,41 +462,114 @@ private:
         }
     }
 
-    // Live-safe return policy (never uses other miners' answers):
-    // 1) only our private best size
-    // 2) uniform random among every distinct max clique we found, skipping our
-    //    plain degree-greedy clique when an alternative exists.
-    // Backtest analysis: pack answers look like a uniform sample of the max
-    // cliques (no signal in LS hit counts, discovery order, degrees or greedy
-    // overlap), so a uniform pick over a large pool minimizes P(copy).
+    // Live-safe return policy (never uses other miners' answers): rank our own
+    // max-size elites and return the first.
+    //
+    // Evidence (114 public rounds, .tools/fam_rules.py): group max cliques into
+    // families (overlap >= L-3). The pack covers small isolated families almost
+    // fully but only skims large plateau families, so picking inside the largest
+    // family, at the clique with the most plateau neighbours (overlap >= L-1),
+    // collides less than a uniform pick: +0.013..+0.023 mean 1/(m+1) on the
+    // fitting half, +0.010 on unseen rounds. Rules that failed on unseen
+    // rounds (lexicographic, LS hit counts, discovery order) are not used.
+    std::vector<int> rank_elites_locked(std::mt19937& rng) const {
+        std::vector<int> pool;
+        if (elites_.empty()) return pool;
+        const int L = static_cast<int>(elites_.front().size());
+        const std::uint64_t def_h =
+            default_clique_.empty() ? 0 : clique_hash(default_clique_);
+        for (size_t i = 0; i < elites_.size(); ++i) {
+            if (static_cast<int>(elites_[i].size()) != L) continue;
+            if (!default_clique_.empty() && static_cast<int>(default_clique_.size()) == L &&
+                clique_hash(elites_[i]) == def_h)
+                continue;
+            pool.push_back(static_cast<int>(i));
+        }
+        if (pool.empty()) {
+            pool.push_back(0);
+            return pool;
+        }
+        std::shuffle(pool.begin(), pool.end(), rng);
+        if (pool.size() > 1024) pool.resize(1024);  // uniform sample keeps family mix
+        const int m = static_cast<int>(pool.size());
+        std::vector<Bitset> bits(m);
+        for (int a = 0; a < m; ++a) {
+            for (int v : elites_[pool[a]]) bits[a].set(v);
+        }
+        std::vector<int> parent(m), nb(m, 0);
+        for (int a = 0; a < m; ++a) parent[a] = a;
+        auto find = [&](int x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        for (int a = 0; a < m; ++a) {
+            for (int b = a + 1; b < m; ++b) {
+                int ov = 0;
+                for (int w = 0; w < words_; ++w) {
+                    ov += Bitset::popcount_word(bits[a].w[w] & bits[b].w[w]);
+                }
+                if (ov >= L - 3) parent[find(a)] = find(b);
+                if (ov >= L - 1) {
+                    ++nb[a];
+                    ++nb[b];
+                }
+            }
+        }
+        std::vector<int> root(m), fam_size(m, 0);
+        for (int a = 0; a < m; ++a) {
+            root[a] = find(a);
+            ++fam_size[root[a]];
+        }
+        std::vector<std::uint32_t> fam_key(m), key(m);
+        for (int a = 0; a < m; ++a) {
+            fam_key[a] = static_cast<std::uint32_t>(rng());
+            key[a] = static_cast<std::uint32_t>(rng());
+        }
+        std::vector<int> order(m);
+        for (int a = 0; a < m; ++a) order[a] = a;
+        std::sort(order.begin(), order.end(), [&](int x, int y) {
+            const int rx = root[x], ry = root[y];
+            if (fam_size[rx] != fam_size[ry]) return fam_size[rx] > fam_size[ry];
+            if (rx != ry) return fam_key[rx] < fam_key[ry];
+            if (nb[x] != nb[y]) return nb[x] > nb[y];
+            return key[x] < key[y];
+        });
+        std::vector<int> ranked(m);
+        for (int a = 0; a < m; ++a) ranked[a] = pool[order[a]];
+        return ranked;
+    }
+
     std::vector<int> pick_elite(std::mt19937& rng) {
-        std::vector<int> out;
+        ranked_.clear();
+        pick_index_ = 0;
         {
             std::lock_guard<std::mutex> lock(best_mu_);
             if (elites_.empty()) return {};
-            const int L = static_cast<int>(elites_.front().size());
-            const std::uint64_t def_h =
-                default_clique_.empty() ? 0 : clique_hash(default_clique_);
-            std::vector<int> pool;
-            for (size_t i = 0; i < elites_.size(); ++i) {
-                if (static_cast<int>(elites_[i].size()) != L) continue;
-                if (!default_clique_.empty() &&
-                    static_cast<int>(default_clique_.size()) == L &&
-                    clique_hash(elites_[i]) == def_h)
-                    continue;
-                pool.push_back(static_cast<int>(i));
-            }
-            if (pool.empty()) {
-                out = elites_.front();
-            } else {
-                std::uniform_int_distribution<size_t> dist(0, pool.size() - 1);
-                out = elites_[pool[dist(rng)]];
-            }
+            const auto ranked = rank_elites_locked(rng);
+            const size_t keep = std::min<size_t>(ranked.size(), 512);
+            for (size_t r = 0; r < keep; ++r) ranked_.push_back(elites_[ranked[r]]);
+            // Uniform over the top 10% (at least 3): keeps the gain of the
+            // ranking (+0.009 / +0.015 on fit / unseen rounds) while several
+            // uncoordinated hotkeys of one operator rarely pick the same clique.
+            const size_t m = ranked.size();
+            size_t top = std::max<size_t>(std::min<size_t>(3, m), (m + 5) / 10);
+            top = std::min(top, ranked_.size());
+            std::uniform_int_distribution<size_t> dist(0, top - 1);
+            pick_index_ = dist(rng);
         }
-        extend_maximal(out, &rng);
-        return out;
+        for (auto& c : ranked_) extend_maximal(c, &rng);
+        return ranked_[pick_index_];
     }
 
+    // Top ranked max cliques from the last solve() (best first), for
+    // coordinating several of the operator's own hotkeys.
+public:
+    const std::vector<std::vector<int>>& ranked() const { return ranked_; }
+
+private:
     int best_size() const { return best_size_.load(); }
 
     std::vector<int> greedy_from_order(const std::vector<int>& order) const {
